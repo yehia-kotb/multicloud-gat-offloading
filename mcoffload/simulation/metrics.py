@@ -95,8 +95,8 @@ class MetricsCollector:
             "egress_cost": float(sum(o.egress_cost for o in done)),
             "offload_rate": float(np.mean([o.offloaded for o in done])) if done else 0.0,
         }
-        for p in range(self.num_priorities):
+        for p in range(self.num_priorities):  # always present, NaN if no task of p
             group = [o for o in self.outcomes if o.priority == p]
-            if group:
-                out[f"miss_rate_p{p}"] = 1.0 - float(np.mean([o.deadline_met for o in group]))
+            out[f"miss_rate_p{p}"] = (1.0 - float(np.mean([o.deadline_met for o in group]))
+                                      if group else float("nan"))
         return out

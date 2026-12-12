@@ -92,12 +92,17 @@ class NetworkModel:
         if "ESTIMATE" in header:
             warnings.warn(f"{rtt_csv} still holds distance-based ESTIMATES. Replace them with "
                           "measured round-trip times before reporting results.", stacklevel=2)
-        missing = [n for n in names if n not in pd.read_csv(rtt_csv, index_col=0,
-                                                             comment="#").index]
+        table = pd.read_csv(rtt_csv, index_col=0, comment="#")
+        known = [n for n in names if n in table.index and n in table.columns]
+        missing = [n for n in names if n not in known]
+        # Start from distance-based estimates, then overwrite with measured values.
+        rtt = cls.from_coordinates(clouds).rtt_ms.copy()
+        idx = [names.index(n) for n in known]
+        rtt[np.ix_(idx, idx)] = table.loc[known, known].to_numpy(dtype=np.float64)
         if missing:
-            raise ValueError(f"{rtt_csv} has no rows for clouds {missing}")
-        rtt_df = pd.read_csv(rtt_csv, index_col=0, comment="#").loc[names, names]
-        rtt = rtt_df.to_numpy(dtype=np.float64)
+            warnings.warn(f"{rtt_csv} has no measured RTT for {missing}; their latency is "
+                          "ESTIMATED from distance. Add measured rows/columns before reporting "
+                          "results for these clouds.", stacklevel=2)
         if bandwidth_csv is not None:
             bw = (pd.read_csv(bandwidth_csv, index_col=0, comment="#")
                   .loc[names, names].to_numpy(np.float64))

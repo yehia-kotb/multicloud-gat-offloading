@@ -1,5 +1,6 @@
 {
   "seed": 0,
+  "system_seed": 0,
   "infrastructure": {
     "clouds": [
       {
@@ -255,7 +256,10 @@
     "hidden_dim": 128,
     "heads": 4,
     "num_layers": 3,
-    "dropout": 0.0
+    "dropout": 0.0,
+    "use_edge_features": true,
+    "use_cloud_links": true,
+    "scorer_pair_features": true
   },
   "ppo": {
     "learning_rate": 0.0003,
@@ -268,6 +272,10 @@
     "rollout_steps": 2048,
     "epochs": 4,
     "minibatch_size": 256,
-    "total_steps": 200000
+    "total_steps": 200000,
+    "eval_every_updates": 5,
+    "eval_episodes": 5,
+    "early_stop_patience": 5,
+    "early_stop_min_delta": 0.005
   }
 }

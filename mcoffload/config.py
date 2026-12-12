@@ -78,6 +78,18 @@ def _default_clouds() -> List[CloudConfig]:
     ]
 
 
+# Further regions for experiments with more clouds (egress: first-tier list
+# prices, approximate; check them before publishing).
+EXTRA_CLOUDS: List[CloudConfig] = [
+    CloudConfig("aws-eu-central-1", "aws", "Frankfurt", 50.1, 8.7, 0.09),
+    CloudConfig("gcp-us-central1", "gcp", "Iowa", 41.3, -95.9, 0.12),
+    CloudConfig("aws-ap-south-1", "aws", "Mumbai", 19.1, 72.9, 0.1093),
+    CloudConfig("gcp-europe-west1", "gcp", "Belgium", 50.4, 3.8, 0.12),
+    CloudConfig("azure-southafricanorth", "azure", "Johannesburg", -26.2, 28.0, 0.12),
+    CloudConfig("aws-sa-east-1", "aws", "Sao Paulo", -23.5, -46.6, 0.15),
+]
+
+
 @dataclass
 class InfrastructureConfig:
     clouds: List[CloudConfig] = field(default_factory=_default_clouds)
@@ -156,11 +168,24 @@ class RewardConfig:
 
 @dataclass
 class ModelConfig:
-    encoder: str = "gat"       # "gat" (proposed) or "mlp" (ablation: no message passing)
+    """Network settings. The last four fields exist for ablation studies.
+
+    encoder: "gat" (GATv2, proposed), "gat1" (original GAT attention) or
+             "mlp" (no message passing).
+    use_edge_features: feed task-VM and cloud-cloud edge features into attention.
+    use_cloud_links: keep the cloud-to-cloud link edges in message passing.
+    scorer_pair_features: give the VM scorer the simulator's per-VM predictions
+                          (predicted run/transfer/wait time, slack, cost) directly.
+    """
+
+    encoder: str = "gat"
     hidden_dim: int = 128
     heads: int = 4
     num_layers: int = 3
     dropout: float = 0.0
+    use_edge_features: bool = True
+    use_cloud_links: bool = True
+    scorer_pair_features: bool = True
 
 
 @dataclass
@@ -176,11 +201,21 @@ class PPOConfig:
     epochs: int = 4
     minibatch_size: int = 256
     total_steps: int = 200_000
+    # evaluation and early stopping (needs an evaluation environment)
+    eval_every_updates: int = 5
+    eval_episodes: int = 5
+    early_stop_patience: int = 5      # evaluations without improvement; 0 = off
+    early_stop_min_delta: float = 0.005  # relative improvement that counts (0.5%)
 
 
 @dataclass
 class ExperimentConfig:
+    """``seed`` controls training (network initialisation, episode order);
+    ``system_seed`` controls which VMs each cloud gets. Keep ``system_seed``
+    fixed when you repeat training with several seeds."""
+
     seed: int = 0
+    system_seed: int = 0
     infrastructure: InfrastructureConfig = field(default_factory=InfrastructureConfig)
     workload: WorkloadConfig = field(default_factory=WorkloadConfig)
     deadline: DeadlineConfig = field(default_factory=DeadlineConfig)
@@ -204,6 +239,21 @@ class ExperimentConfig:
     def load(cls, path: str) -> "ExperimentConfig":
         with open(path, encoding="utf-8") as f:
             return cls.from_dict(json.load(f))
+
+    def with_num_clouds(self, num_clouds: int) -> "ExperimentConfig":
+        """Copy of this config with the first ``num_clouds`` regions of the
+        default list followed by :data:`EXTRA_CLOUDS`."""
+        cfg = ExperimentConfig.from_dict(self.to_dict())
+        pool = list(cfg.infrastructure.clouds)
+        names = {c.name for c in pool}
+        pool += [CloudConfig(**dataclasses.asdict(c)) for c in EXTRA_CLOUDS if c.name not in names]
+        if not 1 <= num_clouds <= len(pool):
+            raise ValueError(f"num_clouds must be between 1 and {len(pool)}")
+        vms = cfg.infrastructure.clouds[0].vms if cfg.infrastructure.clouds else 8
+        cfg.infrastructure.clouds = pool[:num_clouds]
+        for c in cfg.infrastructure.clouds:
+            c.vms = vms
+        return cfg
 
     @classmethod
     def synthetic(cls, **overrides: Any) -> "ExperimentConfig":

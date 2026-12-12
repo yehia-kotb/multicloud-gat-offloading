@@ -39,7 +39,7 @@ class MultiCloudOffloadingEnv(gym.Env):
                  system_seed: Optional[int] = None) -> None:
         super().__init__()
         self.config = config
-        seed = config.seed if system_seed is None else system_seed
+        seed = config.system_seed if system_seed is None else system_seed
         self.system = system or InfrastructureBuilder(config.infrastructure).build(
             np.random.default_rng(seed))
         self.workload = workload or WorkloadFactory.create(config)

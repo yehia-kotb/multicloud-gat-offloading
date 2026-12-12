@@ -103,6 +103,23 @@ everything that must survive the session in `MyDrive/mcoffload/`:
 
 Set `USE_DRIVE = False` in the notebook to use the temporary Colab disk instead.
 
+### Additional experiments (seeds, load, system size, ablations)
+`notebooks/additional_experiments.ipynb` reuses finished runs from Drive and adds:
+extra training seeds with a paired Wilcoxon test, a load sweep (utilization
+0.5 to 0.9), transfer to 3, 6 and 8 clouds without retraining, and design
+ablations (`encoder="gat1"`, `use_edge_features`, `use_cloud_links`,
+`scorer_pair_features` in `ModelConfig`). Finished runs are skipped, so the
+notebook can be re-run after a disconnect.
+
+### Training options
+- **Early stopping:** `ppo.early_stop_patience` evaluations without a relative
+  gain of `ppo.early_stop_min_delta` stop training (default 5 and 0.5%;
+  0 turns it off). The best model is restored at the end.
+- **Seeds:** `seed` controls training; `system_seed` controls the VMs of each
+  cloud. Keep `system_seed` fixed when repeating training with several seeds.
+- **Logs:** `train_log.csv` and `update_log.csv` have fixed columns; an
+  existing log is renamed with a timestamp when a new run starts in the same folder.
+
 ### Locally
 ```bash
 pip install -r requirements.txt

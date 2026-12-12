@@ -5,11 +5,11 @@ from typing import Dict, Tuple
 
 import torch
 from torch import nn
-from torch_geometric.nn import GATv2Conv, HeteroConv, global_mean_pool
+from torch_geometric.nn import GATConv, GATv2Conv, HeteroConv, global_mean_pool
 from torch_geometric.utils import to_dense_batch
 
 from ..config import ModelConfig
-from ..env.graph import EDGE_TYPES, EDGE_TYPES_WITH_ATTR
+from ..env.graph import CLOUD_CLOUD, EDGE_TYPES, EDGE_TYPES_WITH_ATTR
 
 
 def _mlp(in_dim: int, hidden: int, out_dim: int) -> nn.Sequential:
@@ -19,11 +19,16 @@ def _mlp(in_dim: int, hidden: int, out_dim: int) -> nn.Sequential:
 
 
 class HeteroGATEncoder(nn.Module):
-    """Stack of heterogeneous GATv2 layers with residual connections.
+    """Stack of heterogeneous GAT layers with residual connections.
 
     Each edge type has its own attention layer; messages arriving at a node
     from different edge types are summed. Edge features (task-VM
     predictions, cloud-cloud latency/egress) enter the attention scores.
+
+    Ablation switches (``ModelConfig``): ``encoder="gat1"`` uses the original
+    GAT attention instead of GATv2, ``use_edge_features=False`` removes edge
+    features from attention, ``use_cloud_links=False`` drops the
+    cloud-to-cloud edges.
     """
 
     def __init__(self, dims: Dict[str, int], config: ModelConfig) -> None:
@@ -33,26 +38,30 @@ class HeteroGATEncoder(nn.Module):
             raise ValueError("hidden_dim must be divisible by heads")
         self.input_proj = nn.ModuleDict({nt: nn.Linear(dims[nt], h)
                                          for nt in ("task", "vm", "cloud")})
+        conv_cls = GATConv if config.encoder == "gat1" else GATv2Conv
+        self.edge_types = [et for et in EDGE_TYPES
+                           if config.use_cloud_links or et != CLOUD_CLOUD]
+        self.attr_types = ({et: k for et, k in EDGE_TYPES_WITH_ATTR.items() if et in self.edge_types}
+                           if config.use_edge_features else {})
         self.layers = nn.ModuleList()
         self.norms = nn.ModuleList()
         for _ in range(config.num_layers):
             convs = {}
-            for et in EDGE_TYPES:
-                edge_dim = dims[EDGE_TYPES_WITH_ATTR[et]] if et in EDGE_TYPES_WITH_ATTR else None
-                convs[et] = GATv2Conv((h, h), h // heads, heads=heads, edge_dim=edge_dim,
-                                      add_self_loops=False, dropout=config.dropout)
+            for et in self.edge_types:
+                edge_dim = dims[self.attr_types[et]] if et in self.attr_types else None
+                convs[et] = conv_cls((h, h), h // heads, heads=heads, edge_dim=edge_dim,
+                                     add_self_loops=False, dropout=config.dropout)
             self.layers.append(HeteroConv(convs, aggr="sum"))
             self.norms.append(nn.ModuleDict({nt: nn.LayerNorm(h)
                                              for nt in ("task", "vm", "cloud")}))
         self.act = nn.ELU()
 
-    @staticmethod
-    def edge_attr_dict(batch) -> Dict[Tuple[str, str, str], torch.Tensor]:
-        return {et: batch[et].edge_attr for et in EDGE_TYPES_WITH_ATTR}
+    def edge_attr_dict(self, batch) -> Dict[Tuple[str, str, str], torch.Tensor]:
+        return {et: batch[et].edge_attr for et in self.attr_types}
 
     def forward(self, batch, num_layers: int = None) -> Dict[str, torch.Tensor]:
         h = {nt: self.input_proj[nt](batch[nt].x) for nt in ("task", "vm", "cloud")}
-        edge_index = batch.edge_index_dict
+        edge_index = {et: ei for et, ei in batch.edge_index_dict.items() if et in self.edge_types}
         edge_attr = self.edge_attr_dict(batch)
         layers = list(zip(self.layers, self.norms))[:num_layers]
         for conv, norms in layers:
@@ -75,7 +84,7 @@ class MLPEncoder(nn.Module):
         return {nt: self.layers[nt](batch[nt].x) for nt in ("task", "vm", "cloud")}
 
 
-ENCODERS = {"gat": HeteroGATEncoder, "mlp": MLPEncoder}
+ENCODERS = {"gat": HeteroGATEncoder, "gat1": HeteroGATEncoder, "mlp": MLPEncoder}
 
 
 class GATActorCritic(nn.Module):
@@ -93,7 +102,8 @@ class GATActorCritic(nn.Module):
         if config.encoder not in ENCODERS:
             raise ValueError(f"Unknown encoder '{config.encoder}'. Options: {sorted(ENCODERS)}")
         self.encoder = ENCODERS[config.encoder](dims, config)
-        self.vm_scorer = _mlp(2 * h + dims["pair"], h, 1)
+        self.use_pair = config.scorer_pair_features
+        self.vm_scorer = _mlp(2 * h + (dims["pair"] if self.use_pair else 0), h, 1)
         self.reject_head = _mlp(2 * h, h, 1)
         self.value_head = _mlp(3 * h, h, 1)
 
@@ -102,7 +112,8 @@ class GATActorCritic(nn.Module):
         vm_batch = batch["vm"].batch
         cloud_batch = batch["cloud"].batch
         h_task = h["task"]                                    # [B, h] (one task per graph)
-        vm_in = torch.cat([h["vm"], h_task[vm_batch], batch["vm"].pair], dim=-1)
+        parts = [h["vm"], h_task[vm_batch]] + ([batch["vm"].pair] if self.use_pair else [])
+        vm_in = torch.cat(parts, dim=-1)
         vm_scores = self.vm_scorer(vm_in).squeeze(-1)         # [N_vm]
         vm_scores = vm_scores.masked_fill(~batch["vm"].feasible, float("-inf"))
         dense, _ = to_dense_batch(vm_scores, vm_batch, fill_value=float("-inf"))
@@ -128,8 +139,10 @@ class GATActorCritic(nn.Module):
         h = enc(batch, num_layers=len(enc.layers) - 1)
         conv = enc.layers[-1].convs[edge_type]
         src, _, dst = edge_type
+        if edge_type not in enc.edge_types:
+            raise ValueError(f"{edge_type} is not used by this model")
         kwargs = {}
-        if edge_type in EDGE_TYPES_WITH_ATTR:
+        if edge_type in enc.attr_types:
             kwargs["edge_attr"] = batch[edge_type].edge_attr
         _, (index, alpha) = conv((h[src], h[dst]), batch[edge_type].edge_index,
                                  return_attention_weights=True, **kwargs)

@@ -177,7 +177,8 @@ class GATPolicy(SchedulingPolicy):
     def __init__(self, agent: PPOAgent, deterministic: bool = True, name: str = None) -> None:
         self.agent = agent
         self.deterministic = deterministic
-        self.name = name or ("GAT-PPO" if agent.model_config.encoder == "gat" else "MLP-PPO")
+        self.name = name or {"gat": "GAT-PPO", "gat1": "GATv1-PPO",
+                             "mlp": "MLP-PPO"}.get(agent.model_config.encoder, "PPO")
         self._builder = None
         self._topology = None
 
