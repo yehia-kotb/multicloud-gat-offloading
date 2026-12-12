@@ -1,0 +1,11 @@
+# ESTIMATE: round-trip times (ms) computed from great-circle distance. NOT measured.
+# Replace every value with measured RTTs before reporting results, e.g. from
+# CloudCast (arXiv 2201.06989), the Azure / Google Cloud published inter-region
+# latency tables, the Kentik Cloud Latency Map, or your own ping tests.
+# Then delete these comment lines (the word ESTIMATE triggers a warning).
+# Rows = source cloud, columns = destination cloud. Names must match the config.
+,aws-us-east-1,azure-westeurope,gcp-asia-southeast1,azure-uaenorth
+aws-us-east-1,0.5,101.4,250.6,183.6
+azure-westeurope,101.4,0.5,169.8,84.5
+gcp-asia-southeast1,250.6,169.8,0.5,95.4
+azure-uaenorth,183.6,84.5,95.4,0.5
