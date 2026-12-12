@@ -6,7 +6,7 @@ and cost. The multicloud system is modelled as a **heterogeneous graph**
 (tasks, virtual machines, clouds), and a **graph attention network (GATv2)**
 trained with **PPO** decides where each arriving task runs.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/YOUR_GITHUB_USER/multicloud-gat-offloading/blob/main/notebooks/colab_quickstart.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yehia-kotb/multicloud-gat-offloading/blob/main/notebooks/colab_quickstart.ipynb)
 
 ---
 
