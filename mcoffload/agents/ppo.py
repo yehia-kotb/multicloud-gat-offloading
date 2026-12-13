@@ -101,6 +101,26 @@ class PPOAgent:
         return int(action.item()), float(dist.log_prob(index).item()), float(value.item())
 
     @torch.no_grad()
+    def act_batch(self, graphs: List[HeteroData], deterministic: bool = False
+                  ) -> Tuple[List[int], List[float], List[float]]:
+        """:meth:`act` for several graphs with one forward pass (parallel envs)."""
+        self.network.eval()
+        batch = Batch.from_data_list(graphs).to(self.device)
+        logits, value = self.network(batch)
+        dist = Categorical(logits=logits)
+        index = logits.argmax(-1) if deterministic else dist.sample()
+        v_max = logits.size(-1) - 1
+        num_vms = torch.tensor([g["vm"].num_nodes for g in graphs], device=self.device)
+        action = dense_to_env_action(index, num_vms, v_max)
+        return (action.tolist(), dist.log_prob(index).tolist(), value.tolist())
+
+    @torch.no_grad()
+    def values(self, graphs: List[HeteroData]) -> List[float]:
+        self.network.eval()
+        _, value = self.network(Batch.from_data_list(graphs).to(self.device))
+        return value.tolist()
+
+    @torch.no_grad()
     def value(self, graph: HeteroData) -> float:
         self.network.eval()
         _, value = self.network(Batch.from_data_list([graph]).to(self.device))
@@ -177,8 +197,10 @@ class GATPolicy(SchedulingPolicy):
     def __init__(self, agent: PPOAgent, deterministic: bool = True, name: str = None) -> None:
         self.agent = agent
         self.deterministic = deterministic
-        self.name = name or {"gat": "GAT-PPO", "gat1": "GATv1-PPO",
-                             "mlp": "MLP-PPO"}.get(agent.model_config.encoder, "PPO")
+        mc = agent.model_config
+        self.name = name or ({"gat": "GAT-PPO", "gat1": "GATv1-PPO",
+                              "mlp": "MLP-PPO"}.get(mc.encoder, "PPO")
+                             + ("-v2" if mc.queue_nodes or mc.residual_prior else ""))
         self._builder = None
         self._topology = None
 
@@ -186,5 +208,19 @@ class GATPolicy(SchedulingPolicy):
         if self._topology is not env.topology:
             from ..env.graph import GraphBuilder
             self._builder, self._topology = GraphBuilder(env.topology), env.topology
+        mc = self.agent.model_config
+        if mc.queue_nodes and "job" not in obs:
+            # A V2 model in an environment built without queue nodes (e.g. a V1
+            # config): compute them here, so V1 and V2 policies can be compared
+            # on exactly the same episodes.
+            obs = dict(obs)
+            if env.current_task is None or env.estimates is None:
+                obs["job"] = np.zeros((0, env.encoder.job_dim), np.float32)
+                obs["job_vm"] = np.zeros(0, np.int64)
+            else:
+                obs["job"], obs["job_vm"] = env.encoder.encode_jobs(
+                    env.simulator, env.current_task, env.estimates, mc.max_jobs_per_vm)
+        elif not mc.queue_nodes and "job" in obs:
+            obs = {k: v for k, v in obs.items() if k not in ("job", "job_vm")}
         action, _, _ = self.agent.act(self._builder.build(obs), self.deterministic)
         return action

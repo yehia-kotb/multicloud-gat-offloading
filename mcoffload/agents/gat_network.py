@@ -6,10 +6,10 @@ from typing import Dict, Tuple
 import torch
 from torch import nn
 from torch_geometric.nn import GATConv, GATv2Conv, HeteroConv, global_mean_pool
-from torch_geometric.utils import to_dense_batch
+from torch_geometric.utils import scatter, to_dense_batch
 
 from ..config import ModelConfig
-from ..env.graph import CLOUD_CLOUD, EDGE_TYPES, EDGE_TYPES_WITH_ATTR
+from ..env.graph import CLOUD_CLOUD, EDGE_TYPES, EDGE_TYPES_WITH_ATTR, JOB_EDGE_TYPES
 
 
 def _mlp(in_dim: int, hidden: int, out_dim: int) -> nn.Sequential:
@@ -29,6 +29,9 @@ class HeteroGATEncoder(nn.Module):
     GAT attention instead of GATv2, ``use_edge_features=False`` removes edge
     features from attention, ``use_cloud_links=False`` drops the
     cloud-to-cloud edges.
+
+    V2: with ``queue_nodes`` (and ``"job"`` in ``dims``) the encoder also has
+    a ``job`` node type and the job<->VM edge types.
     """
 
     def __init__(self, dims: Dict[str, int], config: ModelConfig) -> None:
@@ -36,11 +39,15 @@ class HeteroGATEncoder(nn.Module):
         h, heads = config.hidden_dim, config.heads
         if h % heads:
             raise ValueError("hidden_dim must be divisible by heads")
-        self.input_proj = nn.ModuleDict({nt: nn.Linear(dims[nt], h)
-                                         for nt in ("task", "vm", "cloud")})
+        self.node_types = ("task", "vm", "cloud")
+        if config.queue_nodes and "job" in dims:
+            self.node_types += ("job",)
+        self.input_proj = nn.ModuleDict({nt: nn.Linear(dims[nt], h) for nt in self.node_types})
         conv_cls = GATConv if config.encoder == "gat1" else GATv2Conv
         self.edge_types = [et for et in EDGE_TYPES
                            if config.use_cloud_links or et != CLOUD_CLOUD]
+        if "job" in self.node_types:
+            self.edge_types += JOB_EDGE_TYPES
         self.attr_types = ({et: k for et, k in EDGE_TYPES_WITH_ATTR.items() if et in self.edge_types}
                            if config.use_edge_features else {})
         self.layers = nn.ModuleList()
@@ -52,15 +59,14 @@ class HeteroGATEncoder(nn.Module):
                 convs[et] = conv_cls((h, h), h // heads, heads=heads, edge_dim=edge_dim,
                                      add_self_loops=False, dropout=config.dropout)
             self.layers.append(HeteroConv(convs, aggr="sum"))
-            self.norms.append(nn.ModuleDict({nt: nn.LayerNorm(h)
-                                             for nt in ("task", "vm", "cloud")}))
+            self.norms.append(nn.ModuleDict({nt: nn.LayerNorm(h) for nt in self.node_types}))
         self.act = nn.ELU()
 
     def edge_attr_dict(self, batch) -> Dict[Tuple[str, str, str], torch.Tensor]:
         return {et: batch[et].edge_attr for et in self.attr_types}
 
     def forward(self, batch, num_layers: int = None) -> Dict[str, torch.Tensor]:
-        h = {nt: self.input_proj[nt](batch[nt].x) for nt in ("task", "vm", "cloud")}
+        h = {nt: self.input_proj[nt](batch[nt].x) for nt in self.node_types}
         edge_index = {et: ei for et, ei in batch.edge_index_dict.items() if et in self.edge_types}
         edge_attr = self.edge_attr_dict(batch)
         layers = list(zip(self.layers, self.norms))[:num_layers]
@@ -106,6 +112,29 @@ class GATActorCritic(nn.Module):
         self.vm_scorer = _mlp(2 * h + (dims["pair"] if self.use_pair else 0), h, 1)
         self.reject_head = _mlp(2 * h, h, 1)
         self.value_head = _mlp(3 * h, h, 1)
+        # V2: learned scale of the EarliestFinish prior added to VM scores
+        self.prior_scale = (nn.Parameter(torch.tensor(float(config.prior_init)))
+                            if config.residual_prior else None)
+        if config.residual_prior:
+            # Corrections start at zero and rejecting starts unlikely, so the
+            # untrained policy already behaves like EarliestFinish.
+            for head in (self.vm_scorer, self.reject_head):
+                nn.init.zeros_(head[-1].weight)
+                nn.init.zeros_(head[-1].bias)
+            nn.init.constant_(self.reject_head[-1].bias, -float(config.prior_init))
+
+    @staticmethod
+    def heuristic_prior(pair: torch.Tensor, feasible: torch.Tensor,
+                        vm_batch: torch.Tensor) -> torch.Tensor:
+        """Minus the predicted time to finish (run + transfer + wait) relative to
+        the task's deadline budget, shifted so that the best feasible VM of each
+        graph scores 0: the VM EarliestFinish would choose scores highest, and
+        the reject option is not pushed up or down."""
+        prior = -(pair[:, 0] + pair[:, 1] + pair[:, 2])
+        masked = prior.masked_fill(~feasible, float("-inf"))
+        best = scatter(masked, vm_batch, dim=0, reduce="max")
+        best = torch.where(torch.isfinite(best), best, torch.zeros_like(best))
+        return prior - best[vm_batch]
 
     def forward(self, batch) -> Tuple[torch.Tensor, torch.Tensor]:
         h = self.encoder(batch)
@@ -115,6 +144,9 @@ class GATActorCritic(nn.Module):
         parts = [h["vm"], h_task[vm_batch]] + ([batch["vm"].pair] if self.use_pair else [])
         vm_in = torch.cat(parts, dim=-1)
         vm_scores = self.vm_scorer(vm_in).squeeze(-1)         # [N_vm]
+        if self.prior_scale is not None:
+            vm_scores = vm_scores + self.prior_scale * self.heuristic_prior(
+                batch["vm"].pair, batch["vm"].feasible, vm_batch)
         vm_scores = vm_scores.masked_fill(~batch["vm"].feasible, float("-inf"))
         dense, _ = to_dense_batch(vm_scores, vm_batch, fill_value=float("-inf"))
 

@@ -75,6 +75,7 @@ observation ──► heterogeneous graph ──► GATv2 layers (per edge type)
 | task → VM (and back) | only to VMs that can host the task | predicted run, transfer and wait time, deadline slack, cost, egress |
 | VM → cloud (and back) | membership | – |
 | cloud → cloud | network link | round-trip time, egress price |
+| job → VM (and back), V2 only | a task already placed on that VM | – (job node features) |
 
 Feature widths do not depend on the number of clouds or VMs, so a model
 trained on one system can be **tested on larger or smaller systems**.
@@ -110,6 +111,26 @@ extra training seeds with a paired Wilcoxon test, a load sweep (utilization
 ablations (`encoder="gat1"`, `use_edge_features`, `use_cloud_links`,
 `scorer_pair_features` in `ModelConfig`). Finished runs are skipped, so the
 notebook can be re-run after a disconnect.
+
+### V2: queue nodes, heuristic-residual scoring, long GPU training
+`notebooks/v2_experiments.ipynb` trains the V2 agent next to your V1 runs
+(V1 code, checkpoints and results are unchanged; `version="v1"` is the default).
+`ExperimentConfig.as_v2()` switches on:
+
+| Setting | Effect |
+|---|---|
+| `model.queue_nodes` | tasks already placed on a VM (in transit, queued, running) become `job` nodes with `job → VM` edges: priority, remaining run time, slack, whether the new task would overtake them and by how much |
+| `model.residual_prior` | VM score = learned correction + learned scale × EarliestFinish ranking; corrections start at zero, so the untrained policy *is* EarliestFinish |
+| `ppo.bc_episodes` | warm start before PPO: the critic learns the returns of EarliestFinish episodes (without residual scoring, the policy imitates the heuristic instead) |
+| `ppo.num_envs`, `ppo.lr_decay` | parallel environments with one batched forward pass (GPU), linear learning-rate decay, 1M steps by default |
+
+```python
+cfg = ExperimentConfig.load("runs/gat_ppo/config.json").as_v2(total_steps=1_000_000)
+runner.train("gat_v2_seed0", cfg)          # ExperimentRunner picks TrainerV2 for version "v2"
+```
+or `python scripts/train.py --v2 --out runs/gat_v2`. A V2 model can be
+evaluated in a V1 environment (it computes its queue nodes itself), so V1 and V2
+policies are compared on exactly the same episodes.
 
 ### Training options
 - **Early stopping:** `ppo.early_stop_patience` evaluations without a relative
@@ -177,9 +198,12 @@ mcoffload/
     ppo.py               PPOAgent, RolloutBuffer, GATPolicy
   experiments/
     trainer.py           Trainer (logs, checkpoints, periodic evaluation)
+    trainer_v2.py        TrainerV2 (parallel envs, LR decay), BehaviourCloning warm start
     evaluator.py         Evaluator (same test episodes for every policy)
+    runner.py            ExperimentRunner (seeds, load sweep, transfer, paired tests)
 scripts/                 train.py, evaluate.py, download_google_trace.sh
-notebooks/               colab_quickstart.ipynb
+notebooks/               colab_quickstart.ipynb, additional_experiments.ipynb,
+                         v2_experiments.ipynb
 configs/                 default.json (real data), synthetic_quick.json
 data/                    latency_rtt_ms.csv (+ downloaded trace, git-ignored)
 tests/                   pytest suite

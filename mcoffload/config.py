@@ -168,7 +168,9 @@ class RewardConfig:
 
 @dataclass
 class ModelConfig:
-    """Network settings. The last four fields exist for ablation studies.
+    """Network settings. ``use_edge_features`` to ``scorer_pair_features`` exist
+    for ablation studies; the fields after them belong to V2 and are off by
+    default, so V1 runs and checkpoints behave exactly as before.
 
     encoder: "gat" (GATv2, proposed), "gat1" (original GAT attention) or
              "mlp" (no message passing).
@@ -176,6 +178,19 @@ class ModelConfig:
     use_cloud_links: keep the cloud-to-cloud link edges in message passing.
     scorer_pair_features: give the VM scorer the simulator's per-VM predictions
                           (predicted run/transfer/wait time, slack, cost) directly.
+
+    V2:
+    queue_nodes: tasks already placed on a VM (in transit, queued or running)
+                 become ``job`` nodes linked to their VM, so attention can see
+                 who is ahead in each ready queue and who the new task would
+                 overtake. Only graph encoders can use them.
+    max_jobs_per_vm: at most this many job nodes per VM (waiting tasks first,
+                 highest priority first, then running tasks).
+    residual_prior: add ``scale * prior`` to every VM score, where the prior
+                 ranks VMs like the EarliestFinish heuristic (earlier predicted
+                 finish = higher). The network then learns corrections to the
+                 heuristic instead of a ranking from scratch. ``scale`` is
+                 learned and starts at ``prior_init``.
     """
 
     encoder: str = "gat"
@@ -186,6 +201,11 @@ class ModelConfig:
     use_edge_features: bool = True
     use_cloud_links: bool = True
     scorer_pair_features: bool = True
+    # V2
+    queue_nodes: bool = False
+    max_jobs_per_vm: int = 8
+    residual_prior: bool = False
+    prior_init: float = 5.0
 
 
 @dataclass
@@ -206,6 +226,12 @@ class PPOConfig:
     eval_episodes: int = 5
     early_stop_patience: int = 5      # evaluations without improvement; 0 = off
     early_stop_min_delta: float = 0.005  # relative improvement that counts (0.5%)
+    # V2 (used by TrainerV2 only)
+    num_envs: int = 1                 # environments stepped in parallel; one batched forward pass
+    lr_decay: bool = False            # linear learning-rate decay to 0 over total_steps
+    bc_episodes: int = 0              # behaviour-cloning warm start: teacher episodes (0 = off)
+    bc_epochs: int = 10
+    bc_teacher: str = "EarliestFinish"
 
 
 @dataclass
@@ -216,6 +242,7 @@ class ExperimentConfig:
 
     seed: int = 0
     system_seed: int = 0
+    version: str = "v1"   # "v2" trains with TrainerV2 (see ExperimentConfig.as_v2)
     infrastructure: InfrastructureConfig = field(default_factory=InfrastructureConfig)
     workload: WorkloadConfig = field(default_factory=WorkloadConfig)
     deadline: DeadlineConfig = field(default_factory=DeadlineConfig)
@@ -253,6 +280,28 @@ class ExperimentConfig:
         cfg.infrastructure.clouds = pool[:num_clouds]
         for c in cfg.infrastructure.clouds:
             c.vms = vms
+        return cfg
+
+    def as_v2(self, total_steps: int = 1_000_000, num_envs: int = 8) -> "ExperimentConfig":
+        """Copy of this config with the V2 settings: queue nodes, heuristic
+        residual scoring, behaviour-cloning warm start from EarliestFinish,
+        parallel environments, learning-rate decay and a longer budget.
+        Everything else (system, workload, reward, network size) is kept, so
+        V1 and V2 results are directly comparable."""
+        cfg = ExperimentConfig.from_dict(self.to_dict())
+        cfg.version = "v2"
+        cfg.model.queue_nodes = True
+        cfg.model.residual_prior = True
+        p = cfg.ppo
+        p.total_steps = total_steps
+        p.num_envs = num_envs
+        p.rollout_steps = 4096
+        p.minibatch_size = 512
+        p.lr_decay = True
+        p.bc_episodes = 30
+        p.eval_every_updates = 10
+        p.eval_episodes = 10
+        p.early_stop_patience = 8
         return cfg
 
     @classmethod

@@ -8,6 +8,10 @@ Edge types (each with a reverse edge so information flows both ways):
   features = predicted run/transfer/wait time, slack, cost, egress.
 * ``vm --in--> cloud``         membership.
 * ``cloud --link--> cloud``    every ordered pair; edge features = RTT, egress price.
+
+V2: if the observation holds ``job`` rows (``ModelConfig.queue_nodes``), a
+``job`` node type is added with ``job --on--> vm`` and ``vm --hosts--> job``
+edges, so attention sees the tasks waiting or running on each VM.
 """
 from __future__ import annotations
 
@@ -24,7 +28,10 @@ VM_TASK = ("vm", "rev_compatible", "task")
 VM_CLOUD = ("vm", "in", "cloud")
 CLOUD_VM = ("cloud", "has", "vm")
 CLOUD_CLOUD = ("cloud", "link", "cloud")
+JOB_VM = ("job", "on", "vm")
+VM_JOB = ("vm", "hosts", "job")
 EDGE_TYPES = [TASK_VM, VM_TASK, VM_CLOUD, CLOUD_VM, CLOUD_CLOUD]
+JOB_EDGE_TYPES = [JOB_VM, VM_JOB]
 EDGE_TYPES_WITH_ATTR = {TASK_VM: "pair", VM_TASK: "pair", CLOUD_CLOUD: "link"}
 
 
@@ -63,6 +70,12 @@ class GraphBuilder:
         data[CLOUD_VM].edge_index = self._cloud_vm
         data[CLOUD_CLOUD].edge_index = self._link_index
         data[CLOUD_CLOUD].edge_attr = self._link_attr
+        if "job" in obs:
+            data["job"].x = torch.as_tensor(obs["job"], dtype=torch.float32)
+            owner = torch.as_tensor(obs["job_vm"], dtype=torch.long)
+            jobs = torch.arange(owner.numel(), dtype=torch.long)
+            data[JOB_VM].edge_index = torch.stack([jobs, owner])
+            data[VM_JOB].edge_index = torch.stack([owner, jobs])
         return data
 
     def batch(self, observations: Sequence[Dict[str, np.ndarray]]) -> Batch:

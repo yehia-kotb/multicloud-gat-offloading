@@ -27,6 +27,7 @@ from ..env.multicloud_env import MultiCloudOffloadingEnv
 from ..workload import DeadlinePolicy, GoogleTraceParser, GoogleTraceWorkload, WorkloadFactory
 from .evaluator import Evaluator
 from .trainer import Trainer
+from .trainer_v2 import TrainerV2
 
 SUMMARY_METRICS = ["return", "deadline_miss_rate", "miss_rate_p0", "miss_rate_p1", "miss_rate_p2",
                    "avg_response_time", "p95_response_time", "total_cost", "egress_cost",
@@ -88,7 +89,11 @@ class ExperimentRunner:
     # ------------------------------------------------------------------ training
     def train(self, name: str, cfg: Optional[ExperimentConfig] = None,
               skip_existing: bool = True) -> Dict[str, Any]:
-        """Train run ``name`` with ``cfg`` (default: the base config)."""
+        """Train run ``name`` with ``cfg`` (default: the base config).
+
+        A config with ``version == "v2"`` (see :meth:`ExperimentConfig.as_v2`)
+        is trained with :class:`TrainerV2`: behaviour-cloning warm start and
+        ``ppo.num_envs`` parallel environments."""
         cfg = cfg or self.base
         out = self.run_dir(name)
         if skip_existing and self.is_done(name):
@@ -101,10 +106,20 @@ class ExperimentRunner:
         env = self.make_env(cfg)
         eval_env = MultiCloudOffloadingEnv(cfg, system=env.system, workload=env.workload)
         agent = PPOAgent(env.encoder.dims, cfg.model, cfg.ppo, device=self.device, seed=cfg.seed)
-        print(f"[{name}] training on {agent.device}: encoder={cfg.model.encoder}, seed={cfg.seed}, "
-              f"steps<={cfg.ppo.total_steps}, early-stop patience={cfg.ppo.early_stop_patience}")
+        v2 = cfg.version == "v2"
+        print(f"[{name}] training on {agent.device}: {cfg.version}, encoder={cfg.model.encoder}, "
+              f"seed={cfg.seed}, steps<={cfg.ppo.total_steps}, "
+              f"early-stop patience={cfg.ppo.early_stop_patience}"
+              + (f", parallel envs={cfg.ppo.num_envs}, queue nodes={cfg.model.queue_nodes}, "
+                 f"residual prior={cfg.model.residual_prior}, warm start={cfg.ppo.bc_episodes} episodes"
+                 if v2 else ""))
         t0 = time.time()
-        trainer = Trainer(env, agent, out, eval_env=eval_env, seed=cfg.seed)
+        if v2:
+            envs = [env] + [MultiCloudOffloadingEnv(cfg, system=env.system, workload=env.workload)
+                            for _ in range(max(1, cfg.ppo.num_envs) - 1)]
+            trainer = TrainerV2(envs, agent, out, eval_env=eval_env, seed=cfg.seed)
+        else:
+            trainer = Trainer(env, agent, out, eval_env=eval_env, seed=cfg.seed)
         rows = trainer.train()
         info = {"name": name, "steps": trainer.steps_done,
                 "episodes": len(rows),
@@ -112,7 +127,7 @@ class ExperimentRunner:
                                      else None),
                 "stopped_early": trainer.stopped_early,
                 "minutes": round((time.time() - t0) / 60, 1),
-                "encoder": cfg.model.encoder, "seed": cfg.seed}
+                "encoder": cfg.model.encoder, "seed": cfg.seed, "version": cfg.version}
         with open(os.path.join(out, "done.json"), "w", encoding="utf-8") as f:
             json.dump(info, f, indent=2)
         print(f"[{name}] done in {info['minutes']} min, best eval_return {info['best_eval_return']}")

@@ -42,6 +42,7 @@ class VMRuntime:
         self.disk = simpy.Container(env, capacity=to_mb(vm.disk_gb), init=to_mb(vm.disk_gb))
         self.running: Dict[int, float] = {}               # task_id -> expected end time
         self.pending: Dict[int, Tuple[int, float]] = {}   # task_id -> (priority, exec time)
+        self.assigned: Dict[int, Task] = {}               # placed here and not finished (V2 queue nodes)
         self.busy_time = 0.0
 
     # ------------------------------------------------------------------ state queries
@@ -155,6 +156,7 @@ class MultiCloudSimulator:
         rt = self.vms[vm_id]
         exec_time = rt.vm.execution_time(task)
         rt.pending[task.task_id] = (task.priority, exec_time)
+        rt.assigned[task.task_id] = task
         task.assigned_vm = vm_id
         task.status = TaskStatus.IN_TRANSIT
         self._active += 1
@@ -222,6 +224,7 @@ class MultiCloudSimulator:
                 yield rt.disk.put(disk)
         task.finish_time = env.now
         task.status = TaskStatus.COMPLETED
+        rt.assigned.pop(task.task_id, None)
         self._active -= 1
         outcome = TaskOutcome(
             task.task_id, task.priority, task.source_cloud, task.arrival_time, task.deadline,

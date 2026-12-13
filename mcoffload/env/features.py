@@ -8,6 +8,12 @@ Edge features
     task->vm  : run / transfer / wait time and slack relative to the deadline,
                 normalised cost and egress, same-cloud flag, feasibility
     cloud->cloud : normalised RTT and egress price of the sending cloud
+V2 queue nodes (``queue_nodes=True``)
+    job   : one node per task already placed on a VM and not finished:
+            priority, status (in transit / queued / running), remaining run
+            time, time to its deadline, predicted slack, whether it is ahead
+            of the new task, whether the new task would overtake it, and the
+            delay that overtaking would cause relative to its deadline
 
 The feature *widths* depend only on the number of services, operating
 systems and priorities, not on how many clouds or VMs there are, so one
@@ -20,7 +26,7 @@ from typing import Dict
 
 import numpy as np
 
-from ..core.entities import Task
+from ..core.entities import Task, TaskStatus
 from ..core.infrastructure import MultiCloudSystem
 from ..simulation.simulator import Estimates, MultiCloudSimulator
 
@@ -48,14 +54,18 @@ class FeatureEncoder:
     LINK_DIM = 2
     PAIR_DIM = 8
     CLOUD_DIM = 5
+    JOB_NUMERIC = 10  # 3 status + 4 times/slacks + 2 flags + overtaking delay
 
     def __init__(self, system: MultiCloudSystem, num_priorities: int,
                  reference_work: float = 40.0, reference_data_mb: float = 50.0,
                  max_rtt_ms: float = 400.0, max_egress_per_gb: float = 0.2,
                  max_price_per_core_second: float = 2e-4, max_vcpus: int = 16,
                  max_memory_gb: float = 128.0, max_disk_gb: float = 500.0,
-                 max_vms_per_cloud: int = 32) -> None:
+                 max_vms_per_cloud: int = 32, queue_nodes: bool = False,
+                 max_jobs_per_vm: int = 8) -> None:
         self.system = system
+        self.queue_nodes = queue_nodes
+        self.max_jobs_per_vm = max_jobs_per_vm
         self.P = num_priorities
         self.S = system.num_services
         self.O = system.num_os
@@ -83,9 +93,16 @@ class FeatureEncoder:
         return 9 + self.S + self.O
 
     @property
+    def job_dim(self) -> int:
+        return self.P + self.JOB_NUMERIC
+
+    @property
     def dims(self) -> Dict[str, int]:
-        return {"task": self.task_dim, "vm": self.vm_dim, "cloud": self.CLOUD_DIM,
-                "pair": self.PAIR_DIM, "link": self.LINK_DIM}
+        d = {"task": self.task_dim, "vm": self.vm_dim, "cloud": self.CLOUD_DIM,
+             "pair": self.PAIR_DIM, "link": self.LINK_DIM}
+        if self.queue_nodes:
+            d["job"] = self.job_dim
+        return d
 
     # ------------------------------------------------------------------ static parts
     def _encode_vm_static(self) -> np.ndarray:
@@ -166,15 +183,65 @@ class FeatureEncoder:
             est.feasible.astype(np.float64)], axis=1).astype(np.float32)
 
         mask = np.concatenate([est.feasible, [True]]).astype(np.int8)
-        return {"task": self.encode_task(task)[None, :], "vm": vm_feat.astype(np.float32),
-                "cloud": cloud_feat, "pair": pair, "action_mask": mask}
+        obs = {"task": self.encode_task(task)[None, :], "vm": vm_feat.astype(np.float32),
+               "cloud": cloud_feat, "pair": pair, "action_mask": mask}
+        if self.queue_nodes:
+            obs["job"], obs["job_vm"] = self.encode_jobs(sim, task, est)
+        return obs
+
+    # ------------------------------------------------------------------ V2 queue nodes
+    def encode_jobs(self, sim: MultiCloudSimulator, task: Task, est: Estimates,
+                    max_jobs_per_vm: int = None):
+        """Job-node features and the VM index of each job node."""
+        limit = max_jobs_per_vm or self.max_jobs_per_vm
+        now, rows, owner = sim.now, [], []
+        status_col = {TaskStatus.IN_TRANSIT: 0, TaskStatus.QUEUED: 1, TaskStatus.RUNNING: 2}
+        for v, rt in enumerate(sim.vms):
+            if not rt.assigned:
+                continue
+            waiting = [t for t in rt.assigned.values() if t.status != TaskStatus.RUNNING]
+            running = [t for t in rt.assigned.values() if t.status == TaskStatus.RUNNING]
+            waiting.sort(key=lambda t: (-t.priority, t.arrival_time))
+            running.sort(key=lambda t: rt.running.get(t.task_id, now))
+            for job in (waiting + running)[:limit]:
+                is_running = job.status == TaskStatus.RUNNING
+                rel = max(job.relative_deadline, 1e-6)
+                if is_running:
+                    remaining = max(0.0, rt.running.get(job.task_id, now) - now)
+                    finish_in = remaining
+                else:
+                    remaining = rt.vm.execution_time(job)
+                    finish_in = rt.estimated_wait(job.priority) + remaining
+                overtaken = (not is_running) and task.priority > job.priority
+                delay = est.execution_time[v] / rt.vm.vcpus if overtaken else 0.0
+                prio = np.zeros(self.P)
+                prio[min(job.priority, self.P - 1)] = 1.0
+                status = np.zeros(3)
+                status[status_col.get(job.status, 1)] = 1.0
+                rows.append(np.concatenate([
+                    prio, status,
+                    [np.log1p(remaining / self.ref_work),
+                     np.log1p(finish_in / self.ref_work),
+                     np.clip((job.deadline - now) / rel, -5, 5),
+                     np.clip((job.deadline - now - finish_in) / rel, -5, 5),
+                     float(is_running or job.priority >= task.priority),
+                     float(overtaken),
+                     np.clip(delay / rel, 0, 10)]]))
+                owner.append(v)
+        if not rows:
+            return np.zeros((0, self.job_dim), np.float32), np.zeros(0, np.int64)
+        return np.asarray(rows, np.float32), np.asarray(owner, np.int64)
 
     def empty_observation(self) -> Dict[str, np.ndarray]:
         V, C = self.system.num_vms, self.system.num_clouds
         mask = np.zeros(V + 1, dtype=np.int8)
         mask[-1] = 1
-        return {"task": np.zeros((1, self.task_dim), np.float32),
-                "vm": np.zeros((V, self.vm_dim), np.float32),
-                "cloud": np.zeros((C, self.CLOUD_DIM), np.float32),
-                "pair": np.zeros((V, self.PAIR_DIM), np.float32),
-                "action_mask": mask}
+        obs = {"task": np.zeros((1, self.task_dim), np.float32),
+               "vm": np.zeros((V, self.vm_dim), np.float32),
+               "cloud": np.zeros((C, self.CLOUD_DIM), np.float32),
+               "pair": np.zeros((V, self.PAIR_DIM), np.float32),
+               "action_mask": mask}
+        if self.queue_nodes:
+            obs["job"] = np.zeros((0, self.job_dim), np.float32)
+            obs["job_vm"] = np.zeros(0, np.int64)
+        return obs

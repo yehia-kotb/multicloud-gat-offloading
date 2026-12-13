@@ -5,6 +5,8 @@ Examples:
     python scripts/train.py --config configs/default.json --steps 300000
     python scripts/train.py --encoder mlp --out runs/ablation_mlp
     python scripts/train.py --synthetic --steps 5000         # quick check, no downloads
+    python scripts/train.py --v2 --out runs/gat_v2           # V2: queue nodes, residual
+                                                             # scoring, warm start, 8 envs
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mcoffload.agents import PPOAgent  # noqa: E402
 from mcoffload.config import ExperimentConfig  # noqa: E402
 from mcoffload.env import MultiCloudOffloadingEnv  # noqa: E402
-from mcoffload.experiments import Trainer  # noqa: E402
+from mcoffload.experiments import Trainer, TrainerV2  # noqa: E402
 
 
 def main() -> None:
@@ -29,6 +31,8 @@ def main() -> None:
     ap.add_argument("--device", help="cuda or cpu (default: cuda if available)")
     ap.add_argument("--seed", type=int, help="override config seed")
     ap.add_argument("--out", default="runs/gat_ppo", help="output folder")
+    ap.add_argument("--v2", action="store_true",
+                    help="V2 settings (ExperimentConfig.as_v2); --steps still applies")
     args = ap.parse_args()
 
     cfg = ExperimentConfig.load(args.config) if args.config else ExperimentConfig()
@@ -40,6 +44,8 @@ def main() -> None:
         cfg.model.encoder = args.encoder
     if args.seed is not None:
         cfg.seed = args.seed
+    if args.v2:
+        cfg = cfg.as_v2(total_steps=args.steps or 1_000_000)
     os.makedirs(args.out, exist_ok=True)
     cfg.save(os.path.join(args.out, "config.json"))
 
@@ -49,7 +55,12 @@ def main() -> None:
     agent = PPOAgent(env.encoder.dims, cfg.model, cfg.ppo, device=args.device, seed=cfg.seed)
     print(f"device: {agent.device} | parameters: "
           f"{sum(p.numel() for p in agent.network.parameters()):,}")
-    Trainer(env, agent, args.out, eval_env=eval_env, seed=cfg.seed).train(args.steps)
+    if cfg.version == "v2":
+        envs = [env] + [MultiCloudOffloadingEnv(cfg, system=env.system, workload=env.workload)
+                        for _ in range(max(1, cfg.ppo.num_envs) - 1)]
+        TrainerV2(envs, agent, args.out, eval_env=eval_env, seed=cfg.seed).train(args.steps)
+    else:
+        Trainer(env, agent, args.out, eval_env=eval_env, seed=cfg.seed).train(args.steps)
     print(f"Saved checkpoints and logs to {args.out}")
 
 

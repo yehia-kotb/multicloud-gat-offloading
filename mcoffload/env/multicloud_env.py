@@ -28,7 +28,9 @@ class MultiCloudOffloadingEnv(gym.Env):
     all placed tasks finish and their rewards are added to the last step.
 
     Observation: a dict of arrays (see :class:`FeatureEncoder`); turn it
-    into a graph with :class:`mcoffload.env.graph.GraphBuilder`.
+    into a graph with :class:`mcoffload.env.graph.GraphBuilder`. With
+    ``config.model.queue_nodes`` (V2) it also holds ``job`` (variable number
+    of rows, not part of ``observation_space``) and ``job_vm``.
     """
 
     metadata = {"render_modes": []}
@@ -48,7 +50,9 @@ class MultiCloudOffloadingEnv(gym.Env):
                                              config.workload.num_priorities)
         self.encoder = FeatureEncoder(self.system, config.workload.num_priorities,
                                       reference_work=config.workload.mean_cpu_work,
-                                      reference_data_mb=config.workload.mean_data_size_mb)
+                                      reference_data_mb=config.workload.mean_data_size_mb,
+                                      queue_nodes=config.model.queue_nodes,
+                                      max_jobs_per_vm=config.model.max_jobs_per_vm)
         self._calibrated = False
         self._estimates: Optional[Estimates] = None
         self._episode_return = 0.0
