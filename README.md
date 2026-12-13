@@ -122,7 +122,8 @@ notebook can be re-run after a disconnect.
 | `model.queue_nodes` | tasks already placed on a VM (in transit, queued, running) become `job` nodes with `job → VM` edges: priority, remaining run time, slack, whether the new task would overtake them and by how much |
 | `model.residual_prior` | VM score = learned correction + learned scale × EarliestFinish ranking; corrections start at zero, so the untrained policy *is* EarliestFinish |
 | `ppo.bc_episodes` | warm start before PPO: the critic learns the returns of EarliestFinish episodes (without residual scoring, the policy imitates the heuristic instead) |
-| `ppo.num_envs`, `ppo.lr_decay` | parallel environments with one batched forward pass (GPU), linear learning-rate decay, 1M steps by default |
+| `ppo.num_envs`, `ppo.lr_decay` | parallel environments with one batched forward pass, linear learning-rate decay, 1M steps by default (the notebook uses 500k) |
+| resume | after every update the full state is saved to `resume.pt`; `runner.train` continues an interrupted run from its last update |
 
 ```python
 cfg = ExperimentConfig.load("runs/gat_ppo/config.json").as_v2(total_steps=1_000_000)

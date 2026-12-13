@@ -93,7 +93,9 @@ class ExperimentRunner:
 
         A config with ``version == "v2"`` (see :meth:`ExperimentConfig.as_v2`)
         is trained with :class:`TrainerV2`: behaviour-cloning warm start and
-        ``ppo.num_envs`` parallel environments."""
+        ``ppo.num_envs`` parallel environments. A V2 run that was interrupted
+        (its folder has ``resume.pt`` but no ``done.json``) continues from its
+        last completed update instead of starting again."""
         cfg = cfg or self.base
         out = self.run_dir(name)
         if skip_existing and self.is_done(name):
@@ -117,7 +119,9 @@ class ExperimentRunner:
         if v2:
             envs = [env] + [MultiCloudOffloadingEnv(cfg, system=env.system, workload=env.workload)
                             for _ in range(max(1, cfg.ppo.num_envs) - 1)]
-            trainer = TrainerV2(envs, agent, out, eval_env=eval_env, seed=cfg.seed)
+            can_resume = os.path.exists(os.path.join(out, TrainerV2.RESUME_FILE))
+            trainer = TrainerV2(envs, agent, out, eval_env=eval_env, seed=cfg.seed,
+                                resume=can_resume)
         else:
             trainer = Trainer(env, agent, out, eval_env=eval_env, seed=cfg.seed)
         rows = trainer.train()

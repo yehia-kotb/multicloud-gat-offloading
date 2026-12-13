@@ -163,3 +163,59 @@ def test_v1_checkpoint_without_v2_fields_loads(small_config, tmp_path):
     loaded = PPOAgent.load(path, device="cpu")
     assert loaded.model_config == ModelConfig(**{**small_config.model.__dict__})
     assert loaded.network.prior_scale is None
+
+
+class _Interrupt(Exception):
+    pass
+
+
+def _interrupted_run(cfg, out, stop_after_episodes):
+    """Start a V2 run in ``out`` and kill it (exception) after some episodes."""
+    envs = [MultiCloudOffloadingEnv(cfg)]
+    envs.append(MultiCloudOffloadingEnv(cfg, system=envs[0].system, workload=envs[0].workload))
+    eval_env = MultiCloudOffloadingEnv(cfg, system=envs[0].system, workload=envs[0].workload)
+    agent = PPOAgent(envs[0].encoder.dims, cfg.model, cfg.ppo, device="cpu")
+    trainer = TrainerV2(envs, agent, str(out), eval_env=eval_env)
+
+    def stop(row):
+        if row["episode"] >= stop_after_episodes:
+            raise _Interrupt()
+    try:
+        trainer.train(callback=stop)
+    except _Interrupt:
+        pass
+    return envs, eval_env
+
+
+def test_trainer_v2_resumes_after_interruption(small_config, tmp_path):
+    import pandas as pd
+    cfg = _v2(small_config, total_steps=512)
+    envs, eval_env = _interrupted_run(cfg, tmp_path, stop_after_episodes=6)
+    assert os.path.exists(tmp_path / "resume.pt")
+    saved = torch.load(tmp_path / "resume.pt", weights_only=False)
+    assert 0 < saved["steps"] < 512
+
+    agent = PPOAgent(envs[0].encoder.dims, cfg.model, cfg.ppo, device="cpu")
+    trainer = TrainerV2(envs, agent, str(tmp_path), eval_env=eval_env, resume=True)
+    assert trainer.resumed
+    trainer.train()
+    assert trainer.steps_done >= 512
+    assert not os.path.exists(tmp_path / "resume.pt")        # removed when finished
+    upd = pd.read_csv(tmp_path / "update_log.csv")
+    ups = upd["update"].tolist()
+    assert ups == sorted(set(ups)) and ups[-1] == 512 // cfg.ppo.rollout_steps
+    eps = pd.read_csv(tmp_path / "train_log.csv")["episode"].tolist()
+    assert eps == list(range(1, len(eps) + 1))               # no duplicated or missing rows
+    assert not os.path.exists(tmp_path / "bc_log.csv") or \
+        len(pd.read_csv(tmp_path / "bc_log.csv")) == cfg.ppo.bc_epochs   # warm start ran once
+
+
+def test_runner_resumes_interrupted_v2_run(small_config, tmp_path):
+    cfg = _v2(small_config, total_steps=512)
+    runner = ExperimentRunner(small_config, str(tmp_path), device="cpu")
+    out = tmp_path / "gat_v2_seed0"
+    _interrupted_run(cfg, out, stop_after_episodes=6)
+    steps_before = torch.load(out / "resume.pt", weights_only=False)["steps"]
+    info = runner.train("gat_v2_seed0", cfg)
+    assert steps_before > 0 and info["steps"] >= 512
+    assert runner.is_done("gat_v2_seed0") and not os.path.exists(out / "resume.pt")

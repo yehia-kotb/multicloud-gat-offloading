@@ -27,12 +27,15 @@ class CsvLog:
 
     When a run starts and the file already exists (for example from an
     earlier run in the same folder), the old file is renamed with a
-    timestamp so that each log holds exactly one run.
+    timestamp so that each log holds exactly one run. ``append=True`` (used
+    when a V2 run is resumed) keeps the existing file and adds to it.
     """
 
-    def __init__(self, path: str, columns: List[str]) -> None:
+    def __init__(self, path: str, columns: List[str], append: bool = False) -> None:
         self.path = path
         self.columns = columns
+        if append and os.path.exists(path):   # resuming a run: keep the file
+            return
         if os.path.exists(path):
             stem, ext = os.path.splitext(path)
             os.replace(path, f"{stem}_{time.strftime('%Y%m%d-%H%M%S')}{ext}")
@@ -107,9 +110,12 @@ class Trainer:
         self.steps_done = 0
         os.makedirs(out_dir, exist_ok=True)
         priorities = [f"miss_rate_p{p}" for p in range(env.config.workload.num_priorities)]
+        append = getattr(self, "_append_logs", False)   # set by TrainerV2 when resuming
         self.train_log = CsvLog(os.path.join(out_dir, "train_log.csv"),
-                                ["episode", "step", "return"] + METRIC_COLUMNS + priorities)
-        self.update_log = CsvLog(os.path.join(out_dir, "update_log.csv"), UPDATE_COLUMNS)
+                                ["episode", "step", "return"] + METRIC_COLUMNS + priorities,
+                                append=append)
+        self.update_log = CsvLog(os.path.join(out_dir, "update_log.csv"), UPDATE_COLUMNS,
+                                 append=append)
 
     @property
     def best_path(self) -> str:

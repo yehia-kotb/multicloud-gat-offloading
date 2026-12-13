@@ -11,6 +11,7 @@ module only adds to it. Use it through
 """
 from __future__ import annotations
 
+import csv
 import os
 import time
 from typing import Callable, Dict, List, Optional, Sequence
@@ -177,12 +178,23 @@ class TrainerV2(Trainer):
     ``rollout_steps / len(envs)`` from every environment, with GAE computed per
     environment. Logs, checkpoints, evaluation and early stopping work as in
     :class:`Trainer`; ``bc_log.csv`` records the warm start.
+
+    **Resume:** after every update the full training state is written to
+    ``resume.pt`` (model, optimiser, step and episode counters, best
+    evaluation, early-stopping counter, episode seeds, reward calibration,
+    random-number states). With ``resume=True`` and that file present,
+    training continues from the last completed update, so an interrupted run
+    loses at most one update. The episodes that were in progress are started
+    again from their beginning; the logs continue in the same files.
     """
+
+    RESUME_FILE = "resume.pt"
 
     def __init__(self, envs: Sequence[MultiCloudOffloadingEnv], agent: PPOAgent,
                  out_dir: str = "runs/exp", eval_env: Optional[MultiCloudOffloadingEnv] = None,
                  eval_episodes: Optional[int] = None, eval_every_updates: Optional[int] = None,
-                 seed: int = 0, early_stop_patience: Optional[int] = None) -> None:
+                 seed: int = 0, early_stop_patience: Optional[int] = None,
+                 resume: bool = False) -> None:
         envs = list(envs)
         if not envs:
             raise ValueError("TrainerV2 needs at least one environment")
@@ -190,11 +202,77 @@ class TrainerV2(Trainer):
             raise ValueError("each parallel environment must be a separate object")
         if eval_env is not None and any(eval_env is e for e in envs):
             raise ValueError("eval_env must not be one of the training environments")
+        self.resume_path = os.path.join(out_dir, self.RESUME_FILE)
+        self._resume_state = None
+        if resume and os.path.exists(self.resume_path):
+            self._resume_state = torch.load(self.resume_path, map_location="cpu",
+                                            weights_only=False)
+            self._trim_logs(out_dir, self._resume_state)
+        self._append_logs = self._resume_state is not None
         super().__init__(envs[0], agent, out_dir, eval_env=eval_env, eval_episodes=eval_episodes,
                          eval_every_updates=eval_every_updates, seed=seed,
                          early_stop_patience=early_stop_patience)
         self.envs = envs
         self.warm_start_stats: Dict[str, float] = {}
+
+    @property
+    def resumed(self) -> bool:
+        return self._resume_state is not None
+
+    # ------------------------------------------------------------------ resume
+    @staticmethod
+    def _trim_logs(out_dir: str, state: Dict) -> None:
+        """Drop log rows written after the saved state (the interrupted update)."""
+        for name, key, limit in (("train_log.csv", "episode", state["episodes"]),
+                                 ("update_log.csv", "update", state["updates"])):
+            path = os.path.join(out_dir, name)
+            if not os.path.exists(path):
+                continue
+            with open(path, newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                fields, rows = reader.fieldnames, list(reader)
+            keep = [r for r in rows if r.get(key, "") != "" and float(r[key]) <= limit]
+            tmp = path + ".tmp"
+            with open(tmp, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(keep)
+            os.replace(tmp, path)
+
+    def _save_state(self, **counters) -> None:
+        state = {"network": self.agent.network.state_dict(),
+                 "optimizer": self.agent.optimizer.state_dict(),
+                 "best_eval": self.best_eval,
+                 "stopper": {"best": self.stopper.best, "bad_evals": self.stopper.bad_evals},
+                 "recent_rows": self.episode_rows[-10:],
+                 "cost_scale": self.envs[0].reward_fn.cost_scale,
+                 "agent_rng": self.agent.rng.bit_generator.state,
+                 "torch_rng": torch.get_rng_state(),
+                 "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                 **counters}
+        tmp = self.resume_path + ".tmp"
+        torch.save(state, tmp)
+        os.replace(tmp, self.resume_path)   # never leaves a half-written file
+
+    def _load_state(self) -> Dict:
+        st = self._resume_state
+        self.agent.network.load_state_dict(st["network"])
+        self.agent.optimizer.load_state_dict(st["optimizer"])
+        self.best_eval = st["best_eval"]
+        self.stopper.best = st["stopper"]["best"]
+        self.stopper.bad_evals = st["stopper"]["bad_evals"]
+        self.episode_rows = list(st["recent_rows"])
+        self.agent.rng.bit_generator.state = st["agent_rng"]
+        torch.set_rng_state(st["torch_rng"])
+        if st.get("cuda_rng") is not None and torch.cuda.is_available():
+            try:
+                torch.cuda.set_rng_state_all(st["cuda_rng"])
+            except RuntimeError:
+                pass
+        for env in self.envs:
+            env.reward_fn.cost_scale = st["cost_scale"]
+            env._calibrated = True
+        return st
 
     def _set_lr(self, steps: int, total: int) -> None:
         cfg = self.agent.config
@@ -208,13 +286,25 @@ class TrainerV2(Trainer):
         total_steps = total_steps or cfg.total_steps
         envs, N = self.envs, len(self.envs)
 
-        # first reset calibrates the reward; all environments then share it
-        seeds = [self.seed * 100_000 + i * 10_000 for i in range(N)]
-        obs = [envs[0].reset(seed=seeds[0])[0]]
-        share_calibration(envs)   # the evaluation env calibrates itself, as in V1
-        obs += [envs[i].reset(seed=seeds[i])[0] for i in range(1, N)]
+        steps, updates, episodes, elapsed0 = 0, 0, 0, 0.0
+        if self.resumed:
+            st = self._load_state()
+            seeds = list(st["seeds"])
+            steps, updates, episodes, elapsed0 = (st["steps"], st["updates"], st["episodes"],
+                                                  st["elapsed_s"])
+            if len(seeds) != N:
+                raise ValueError(f"resume state has {len(seeds)} environments, not {N}")
+            obs = [env.reset(seed=seeds[i])[0] for i, env in enumerate(envs)]
+            print(f"[resume] continuing from update {updates}, step {steps:,} "
+                  f"(best eval_return so far {self.best_eval:.3f})", flush=True)
+        else:
+            # first reset calibrates the reward; all environments then share it
+            seeds = [self.seed * 100_000 + i * 10_000 for i in range(N)]
+            obs = [envs[0].reset(seed=seeds[0])[0]]
+            share_calibration(envs)   # the evaluation env calibrates itself, as in V1
+            obs += [envs[i].reset(seed=seeds[i])[0] for i in range(1, N)]
 
-        if cfg.bc_episodes > 0:
+        if cfg.bc_episodes > 0 and not self.resumed:
             bc_env = MultiCloudOffloadingEnv(envs[0].config, system=envs[0].system,
                                              workload=envs[0].workload)
             share_calibration([envs[0], bc_env])
@@ -234,10 +324,11 @@ class TrainerV2(Trainer):
                 self.update_log.append(log)
                 self._print(log)
 
+            self._save_state(seeds=seeds, steps=0, updates=0, episodes=0, elapsed_s=0.0)
+
         graphs = [self.builder.build(o) for o in obs]
         per_env = max(1, cfg.rollout_steps // N)
-        steps, updates, episodes = 0, 0, 0
-        t0 = time.time()
+        t0 = time.time() - elapsed0
         while steps < total_steps:
             buffers = [RolloutBuffer() for _ in range(N)]
             for _ in range(per_env):
@@ -298,15 +389,21 @@ class TrainerV2(Trainer):
             self.update_log.append(log)
             self._print(log)
             self.agent.save(os.path.join(self.out_dir, "last.pt"))
+            # seeds of the episodes in progress: they restart from the beginning on resume
+            self._save_state(seeds=seeds, steps=steps, updates=updates, episodes=episodes,
+                             elapsed_s=round(time.time() - t0, 1))
             if self.stopper.should_stop:
                 self.stopped_early = True
                 print(f"Early stopping: no improvement of more than "
                       f"{100 * cfg.early_stop_min_delta:.1f}% in {self.stopper.patience} "
                       f"evaluations. Best eval_return = {self.best_eval:.3f}", flush=True)
                 break
+        self.steps_done = steps
         if os.path.exists(self.best_path) and self.eval_env is not None:
             best = PPOAgent.load(self.best_path, device=str(self.agent.device))
             self.agent.network.load_state_dict(best.network.state_dict())
         else:
             self.agent.save(self.best_path)
+        if os.path.exists(self.resume_path):
+            os.remove(self.resume_path)        # finished: nothing left to resume
         return self.episode_rows
